@@ -31,6 +31,10 @@ on:
       notes_fr:
         description: "What's new (French)"
         required: false
+      dry_run:
+        description: 'Only build: attach the APK to this run, publish no release'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -78,13 +82,14 @@ jobs:
         working-directory: src/apps/pokaa
         run: |
           VERSION=$(npx expo config --json | node -e "let s='';process.stdin.on('data',(d)=>(s+=d)).on('end',()=>console.log(JSON.parse(s).version))")
-          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [ "$DRY_RUN" != "true" ] && gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::v$VERSION is already released. Bump the version in apps/pokaa/app.config.ts."
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
 
       - name: Generate the Android project
         working-directory: src/apps/pokaa
@@ -111,7 +116,16 @@ jobs:
           "$APKSIGNER" verify --print-certs "$RUNNER_TEMP/pokaa-$VERSION.apk" | grep -i "SHA-256"
           rm "$RUNNER_TEMP/release.jks"
 
+      - name: Keep the APK with this run (dry run)
+        if: inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: pokaa-${{ steps.version.outputs.version }}-apk
+          path: ${{ runner.temp }}/pokaa-${{ steps.version.outputs.version }}.apk
+          retention-days: 7
+
       - name: Publish the release
+        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
