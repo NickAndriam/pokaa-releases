@@ -1,5 +1,9 @@
-# Builds the Pokaa Android app on GitHub's machines and publishes it here as a release:
-# pokaa-<version>.apk plus release.json, which the app reads to offer new versions.
+# Builds the Pokaa Android app on GitHub's machines and publishes it here as a release, one
+# APK per processor type, so each phone downloads only its own native code:
+#   pokaa-<version>.apk              most phones (64-bit ARM)
+#   pokaa-<version>-armeabi-v7a.apk  older and entry-level phones (32-bit ARM)
+#   pokaa-<version>-x86_64.apk       emulators such as BlueStacks
+# plus release.json, which the app reads to offer new versions (and picks its APK from).
 #
 # Run it from the Actions tab ("Build Android release" → Run workflow). The version comes from
 # apps/pokaa/app.config.ts in the code being built: bump it there first, or the run stops
@@ -95,12 +99,17 @@ jobs:
         working-directory: src/apps/pokaa
         run: npx expo prebuild --platform android --no-install --clean
 
-      - name: Build the APK
+      - name: Build the APKs
         working-directory: src/apps/pokaa/android
-        # Phones (64- and 32-bit ARM) and x86_64 emulators such as BlueStacks.
-        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a,x86_64
+        # One build per processor type; Gradle reuses everything but the native code.
+        run: |
+          mkdir -p "$RUNNER_TEMP/unsigned"
+          for ABI in arm64-v8a armeabi-v7a x86_64; do
+            ./gradlew assembleRelease -PreactNativeArchitectures=$ABI
+            cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/unsigned/$ABI.apk"
+          done
 
-      - name: Sign it with the app's key
+      - name: Sign them with the app's key
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -110,18 +119,24 @@ jobs:
         run: |
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           APKSIGNER="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner"
-          "$APKSIGNER" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
-            --out "$RUNNER_TEMP/pokaa-$VERSION.apk" src/apps/pokaa/android/app/build/outputs/apk/release/app-release.apk
-          "$APKSIGNER" verify --print-certs "$RUNNER_TEMP/pokaa-$VERSION.apk" | grep -i "SHA-256"
+          mkdir -p "$RUNNER_TEMP/apks"
+          for ABI in arm64-v8a armeabi-v7a x86_64; do
+            NAME="pokaa-$VERSION-$ABI.apk"
+            [ "$ABI" = arm64-v8a ] && NAME="pokaa-$VERSION.apk"
+            "$APKSIGNER" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
+              --out "$RUNNER_TEMP/apks/$NAME" "$RUNNER_TEMP/unsigned/$ABI.apk"
+            "$APKSIGNER" verify --print-certs "$RUNNER_TEMP/apks/$NAME" | grep -i "SHA-256"
+          done
           rm "$RUNNER_TEMP/release.jks"
+          ls -la "$RUNNER_TEMP/apks"
 
-      - name: Keep the APK with this run (dry run)
+      - name: Keep the APKs with this run (dry run)
         if: inputs.dry_run
         uses: actions/upload-artifact@v4
         with:
-          name: pokaa-${{ steps.version.outputs.version }}-apk
-          path: ${{ runner.temp }}/pokaa-${{ steps.version.outputs.version }}.apk
+          name: pokaa-${{ steps.version.outputs.version }}-apks
+          path: ${{ runner.temp }}/apks
           retention-days: 7
 
       - name: Publish the release
@@ -134,12 +149,18 @@ jobs:
           NOTES_EN: ${{ inputs.notes_en }}
           NOTES_FR: ${{ inputs.notes_fr }}
         run: |
-          APK="pokaa-$VERSION.apk"
+          BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
           node src/apps/pokaa/scripts/release-json.mjs \
             --version "$VERSION" \
-            --apk "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$APK" \
+            --apk "$BASE/pokaa-$VERSION.apk" \
+            --abi "arm64-v8a=$BASE/pokaa-$VERSION.apk" \
+            --abi "armeabi-v7a=$BASE/pokaa-$VERSION-armeabi-v7a.apk" \
+            --abi "x86_64=$BASE/pokaa-$VERSION-x86_64.apk" \
             ${MIN_VERSION:+--min "$MIN_VERSION"} \
             --notes-en "$NOTES_EN" --notes-fr "$NOTES_FR" \
             > "$RUNNER_TEMP/release.json"
-          gh release create "v$VERSION" "$RUNNER_TEMP/$APK" "$RUNNER_TEMP/release.json" \
-            --repo "$GITHUB_REPOSITORY" --title "Pokaa $VERSION" --notes "${NOTES_EN:-Pokaa $VERSION}"
+          printf '%s\n\n%s\n' "${NOTES_EN:-Pokaa $VERSION}" \
+            "Most phones: pokaa-$VERSION.apk. If it won't install (older or entry-level phones): pokaa-$VERSION-armeabi-v7a.apk. BlueStacks and other emulators: pokaa-$VERSION-x86_64.apk." \
+            > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" "$RUNNER_TEMP"/apks/*.apk "$RUNNER_TEMP/release.json" \
+            --repo "$GITHUB_REPOSITORY" --title "Pokaa $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
