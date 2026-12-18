@@ -1,0 +1,131 @@
+# Builds the Pokaa Android app on GitHub's machines and publishes it here as a release:
+# pokaa-<version>.apk plus release.json, which the app reads to offer new versions.
+#
+# Run it from the Actions tab ("Build Android release" → Run workflow). The version comes from
+# apps/pokaa/app.config.ts in the code being built: bump it there first, or the run stops
+# because that release already exists.
+#
+# Secrets (Settings → Secrets and variables → Actions):
+#   SOURCE_SSH_KEY             read-only deploy key of the private NickAndriam/Pokaa repo (its
+#                              code is only fetched onto the build machine, never stored here)
+#   ANDROID_KEYSTORE_BASE64    the app's signing keystore (from EAS), base64
+#   ANDROID_KEYSTORE_PASSWORD  its password
+#   ANDROID_KEY_ALIAS          the key's alias
+#   ANDROID_KEY_PASSWORD       the key's password
+# The same key as the EAS builds, so new versions install over old ones.
+name: Build Android release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch or tag of NickAndriam/Pokaa to build'
+        required: true
+        default: expo-phase-1
+      min_version:
+        description: 'Oldest version that can still play (blank: no minimum)'
+        required: false
+      notes_en:
+        description: "What's new (English)"
+        required: false
+      notes_fr:
+        description: "What's new (French)"
+        required: false
+
+permissions:
+  contents: write
+
+# One release at a time.
+concurrency: release
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # The live server, and the update channel OTA updates are published to.
+      EXPO_PUBLIC_API_ORIGIN: https://pokaa.mada-mg.workers.dev
+      UPDATES_CHANNEL: preview
+    steps:
+      - name: Check out the app's code
+        uses: actions/checkout@v4
+        with:
+          repository: NickAndriam/Pokaa
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_SSH_KEY }}
+          path: src
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.8.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/pnpm-lock.yaml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install
+        working-directory: src
+        run: pnpm install --frozen-lockfile
+
+      - name: Version
+        id: version
+        working-directory: src/apps/pokaa
+        run: |
+          VERSION=$(npx expo config --json | node -e "let s='';process.stdin.on('data',(d)=>(s+=d)).on('end',()=>console.log(JSON.parse(s).version))")
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::v$VERSION is already released. Bump the version in apps/pokaa/app.config.ts."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Generate the Android project
+        working-directory: src/apps/pokaa
+        run: npx expo prebuild --platform android --no-install --clean
+
+      - name: Build the APK
+        working-directory: src/apps/pokaa/android
+        # Phones (64- and 32-bit ARM) and x86_64 emulators such as BlueStacks.
+        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a,x86_64
+
+      - name: Sign it with the app's key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          APKSIGNER="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner"
+          "$APKSIGNER" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
+            --out "$RUNNER_TEMP/pokaa-$VERSION.apk" src/apps/pokaa/android/app/build/outputs/apk/release/app-release.apk
+          "$APKSIGNER" verify --print-certs "$RUNNER_TEMP/pokaa-$VERSION.apk" | grep -i "SHA-256"
+          rm "$RUNNER_TEMP/release.jks"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          # Typed into the run form: passed as variables, never pasted into the script.
+          MIN_VERSION: ${{ inputs.min_version }}
+          NOTES_EN: ${{ inputs.notes_en }}
+          NOTES_FR: ${{ inputs.notes_fr }}
+        run: |
+          APK="pokaa-$VERSION.apk"
+          node src/apps/pokaa/scripts/release-json.mjs \
+            --version "$VERSION" \
+            --apk "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$APK" \
+            ${MIN_VERSION:+--min "$MIN_VERSION"} \
+            --notes-en "$NOTES_EN" --notes-fr "$NOTES_FR" \
+            > "$RUNNER_TEMP/release.json"
+          gh release create "v$VERSION" "$RUNNER_TEMP/$APK" "$RUNNER_TEMP/release.json" \
+            --repo "$GITHUB_REPOSITORY" --title "Pokaa $VERSION" --notes "${NOTES_EN:-Pokaa $VERSION}"
