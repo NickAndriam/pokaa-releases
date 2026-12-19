@@ -25,7 +25,7 @@ on:
       ref:
         description: 'Branch or tag of NickAndriam/Pokaa to build'
         required: true
-        default: expo-phase-1
+        default: main
       min_version:
         description: 'Oldest version that can still play (blank: no minimum)'
         required: false
